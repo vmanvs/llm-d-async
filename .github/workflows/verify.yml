@@ -1,0 +1,122 @@
+name: verify
+
+on:
+  push:
+    branches: ['ci/**']
+
+permissions:
+  contents: read
+
+env:
+  # CI commit -> parent is the merge of main into the PR branch
+  BASE: HEAD~1
+  MAIN: HEAD~1^2
+  PROD_FILES: pkg/redis/sortedset_impl.go
+  NEW_TEST_PKG: ./pkg/redis/
+  NEW_TESTS: '^TestSortedSetFlow_PreClaimPoolGateRefusalReturnsQuota$/^rate-limit$'
+
+jobs:
+  red-green:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: New tests pass with the fix
+        run: go test -count=1 -v -run "$NEW_TESTS" "$NEW_TEST_PKG"
+      - name: New tests fail without the fix
+        run: |
+          git checkout "$BASE" -- $PROD_FILES
+          git diff --stat "$BASE" -- $PROD_FILES
+          if go test -count=1 -v -run "$NEW_TESTS" "$NEW_TEST_PKG" > red.log 2>&1; then
+            cat red.log; echo "::error::new tests pass without the fix"; exit 1
+          fi
+          grep -E -- '^(=== RUN|--- FAIL|--- PASS|\s+preclaim_quota_rollback_test.go)' red.log || cat red.log
+          echo "new tests fail without the fix, as required"
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: asyncq_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_POSTGRES_URL: postgres://postgres@localhost:5432/asyncq_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: make test
+        run: make test
+      - name: make test leaves the tree formatted
+        run: git diff --exit-code -- . ':(exclude)*.out'
+      - name: make test-sql
+        run: make test-sql
+      - name: make test-integration
+        run: make test-integration
+      - name: pipeline module (not covered by make test)
+        working-directory: pipeline
+        run: GOWORK=off go vet ./... && GOWORK=off go test -count=1 ./...
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install golangci-lint
+        run: make golangci-lint
+      - name: Lint the fix
+        run: |
+          rc=0; ./bin/golangci-lint run --timeout 15m > "$RUNNER_TEMP/head.txt" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/head.txt"; echo "rc=$rc"
+      - name: Lint main
+        run: |
+          git checkout -q "$MAIN"
+          ./bin/golangci-lint run --timeout 15m > "$RUNNER_TEMP/base.txt" 2>&1 || true
+          cat "$RUNNER_TEMP/base.txt"
+          git checkout -q -
+      - name: Findings the fix adds
+        run: |
+          norm() { grep -E '^[^ ]+\.go:[0-9]+' "$1" | sed -E 's/^([^:]+):[0-9]+(:[0-9]+)?:/\1:/' | sort -u; }
+          cd "$RUNNER_TEMP"; norm head.txt > head.n; norm base.txt > base.n
+          echo "main findings: $(wc -l < base.n), fix findings: $(wc -l < head.n)"
+          new=$(comm -13 base.n head.n)
+          if [ -n "$new" ]; then echo "::error::new lint findings"; echo "$new"; exit 1; fi
+          echo "no new lint findings"
+
+  pre-commit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pre-commit tools
+        run: make install-pre-commit-tools && echo "$PWD/bin" >> "$GITHUB_PATH"
+      - uses: pre-commit/action@v3.0.1
+        env:
+          SKIP: golangci-lint
